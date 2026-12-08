@@ -112,6 +112,15 @@
     color: #ffffff;
   }
 
+  .company-row { display: flex; align-items: center; gap: 10px; }
+  .add-client-btn {
+    border: none; background: #e8350a; color: #ffffff;
+    width: 30px; height: 30px; border-radius: 50%;
+    font-size: 20px; font-weight: 700; line-height: 30px; padding: 0;
+    cursor: pointer; flex: 0 0 30px;
+    box-shadow: 0 2px 8px rgba(232,53,10,0.4);
+  }
+
   /* NAV TABS */
   .nav-tabs {
     display: flex;
@@ -727,12 +736,15 @@
   </div>
   <div class="header-info-band">
     <div class="header-sub" style="color:#ffffff;font-size:20px;font-weight:700;letter-spacing:1px;text-transform:uppercase;">Bons de livraison</div>
-    <div class="company-switch">
-      <button class="company-btn active" id="company-btn-IDEM" onclick="switchCompany('IDEM')">IDEM</button>
-      <button class="company-btn" id="company-btn-RMP" onclick="switchCompany('RMP')">RMP Pacific</button>
+    <div class="company-row">
+      <div class="company-switch">
+        <button class="company-btn active" id="company-btn-IDEM" onclick="switchCompany('IDEM')">IDEM</button>
+        <button class="company-btn" id="company-btn-RMP" onclick="switchCompany('RMP')">RMP Pacific</button>
+      </div>
+      <button class="add-client-btn" onclick="openAddClient()" title="Ajouter un client" aria-label="Ajouter un client">+</button>
     </div>
   </div>
-  <span style="position:absolute;top:10px;right:12px;font-size:10px;font-weight:600;color:rgba(255,255,255,0.3);letter-spacing:1px;">V41</span>
+  <span style="position:absolute;top:10px;right:12px;font-size:10px;font-weight:600;color:rgba(255,255,255,0.3);letter-spacing:1px;">V43</span>
 </div>
 
 <div class="nav-tabs">
@@ -1224,16 +1236,20 @@ async function uploadToSite(record, bytes, manual) {
   const company = record.company || 'IDEM';
   if (!state.site.on[company] && !manual) return;
   if (!siteReady()) { setSiteStatus(record, 'err', 'Connexion au site non réglée (onglet Réglages)'); return; }
-  if (!record.compte) { setSiteStatus(record, 'err', 'N° de compte client manquant'); return; }
+  const rmpSansNumero = company === 'RMP' && !record.compte && (record.compteIdem || record.email);
+  if (!record.compte && !rmpSansNumero) { setSiteStatus(record, 'err', 'N° de compte client manquant'); return; }
   setSiteStatus(record, 'wait', 'Envoi en cours…');
   try {
     if (!bytes) bytes = await getPdfFromDB(record.id);
     if (!bytes) throw new Error('PDF signé introuvable sur cet appareil');
-    const name = `${company}_BL_${(record.bon || 'signe').replace(/[^a-z0-9]+/gi, '_')}_${record.compte}.pdf`;
+    const ref = record.compte || (record.compteIdem ? 'IDEM' + record.compteIdem : 'client');
+    const name = `${company}_BL_${(record.bon || 'signe').replace(/[^a-z0-9]+/gi, '_')}_${ref}.pdf`;
     const fd = new FormData();
     fd.append('file', new Blob([bytes], { type: 'application/pdf' }), name);
     fd.append('document_type', 'delivery_note');
-    fd.append('client_number', record.compte);
+    fd.append('company', company);
+    fd.append('client_number', record.compte || '');
+    if (record.compteIdem) fd.append('client_number_idem', record.compteIdem);
     fd.append('client_name', record.client || '');
     if (record.email) fd.append('client_email', record.email);
     fd.append('document_number', record.bon || '');
@@ -1242,7 +1258,7 @@ async function uploadToSite(record, bytes, manual) {
     let j = null;
     try { j = await r.json(); } catch (e) {}
     if (r.ok) {
-      setSiteStatus(record, 'ok', 'Déposé dans le compte ' + record.compte);
+      setSiteStatus(record, 'ok', 'Déposé dans le compte ' + (record.compte || ('IDEM ' + (record.compteIdem || '') + ' ' + (record.email || '')).trim()));
       if (manual) showToast('✓ BL déposé sur le site', 'success');
     } else {
       throw new Error((j && j.message) ? j.message : 'erreur ' + r.status);
@@ -1256,7 +1272,16 @@ async function uploadToSite(record, bytes, manual) {
 function resendToSite(id) {
   const r = state.history.find(h => h.id === id);
   if (!r) return;
-  if (!r.compte) {
+  if (!r.compte && r.company === 'RMP' && !r.compteIdem) {
+    const fc = findClient(r.client, '');
+    if (fc && fc.client) {
+      if (fc.client.compteRMP) r.compte = String(fc.client.compteRMP).trim();
+      if (fc.client.compte) r.compteIdem = String(fc.client.compte).trim();
+      if (!r.email && fc.client.email) r.email = fc.client.email;
+      saveToStorage();
+    }
+  }
+  if (!r.compte && !(r.company === 'RMP' && (r.compteIdem || r.email))) {
     const c = prompt('N° de compte client pour ce BL :', '');
     if (!c || !c.trim()) return;
     r.compte = c.trim();
@@ -1305,6 +1330,7 @@ window.onload = () => {
   updateStats();
   updateQueueUI();
   initViewerPinchZoom();
+  stickNavUnderHeader();
 };
 
 function loadFromStorage() {
@@ -1335,12 +1361,73 @@ function loadFromStorage() {
       state.site = Object.assign(state.site, ps);
       state.site.on = Object.assign({ IDEM: true, RMP: false }, ps.on || {});
     }
+    applyRmpNumbersV1();
     fillSiteSettings();
     document.getElementById('email-idem').value = state.companyEmails.IDEM;
     document.getElementById('email-rmp').value = state.companyEmails.RMP;
     renderHistory();
     renderClients();
   } catch(e) {}
+}
+
+// N° de compte RMP Pacific des clients (repris des comptes du site idem.nc, déc. 2026).
+// [n° IDEM, e-mail, n° RMP, nom] — appliqué une seule fois à la liste de clients de l'appareil.
+const RMP_NUMBERS_V1 = [
+  ['2001','adele@offratel.nc','2010','DR ADELE YVES-CHARLES'],
+  ['2009','docannebizien@mls.nc','2005','DR BIZIEN ANNE'],
+  ['2089','cabinetdrchesneau@outlook.fr','2089','DR CHESNEAU PIERRE'],
+  ['2018','drcostes@lagoon.nc','2008','SELARL DU DR COSTES JEROME'],
+  ['2031','cab.duval@mls.nc','2017','DR DUVAL'],
+  ['6056','galindo.thomas.nc@gmail.com','2016','SELARL DR GALINDO THOMAS'],
+  ['2037','cdk@lagoon.nc','2019','SELARL DR HOUDRET PHILIPPE'],
+  ['2070','dr.kouassi.alexandre@gmail.com','2009','Selarl Dr Kouassi'],
+  ['2044','secretariat@jlaville.nc','2020','DR LAVILLE JEAN'],
+  ['2045','cabinetleroux230@gmail.com','2011','DR LE ROUX DENIS'],
+  ['2000','dr.anne.merre@gmail.com','2000','DR MERRE ANNE'],
+  ['2411','pangaudmyriam@gmail.com','DRPANGAUD','DR PANGAUD MYRIAM'],
+  ['1100','doc.prevostingrid@yahoo.fr','2003','DR PREVOST INGRID'],
+  ['2030','russe.raphaelle@gmail.com','2030','DR RUSSE RAPHAELLE'],
+  ['2064','cabdocteursanchis@lagoon.nc','2014','DR SANCHIS PHILIPPE'],
+  ['2010','soulard.dentiste@gmail.com','2022','DR SOULARD VIRGINIE'],
+  ['1001','lda@canl.nc','1012','LABORATOIRE DENTAIRE ASSOCIES'],
+  ['3027','anais.1987@hotmail.fr','1011','LABO DENTAL PACIFIQUE'],
+  ['1003','labogriffon@gmail.com','1018','LABORATOIRE GRIFFON'],
+  ['3021','pamela.dielenseger.miro@gmail.com','1015','LABORATOIRE MIRO'],
+  ['1020','aubryestelle@hotmail.com','1013','LABORATOIRE NEA DENTAL'],
+  ['1002','labodentaireoceanenc@gmail.com','1009','LABORATOIRE DENTAIRE OCEANE'],
+  ['1016','laurence.maugy@gmail.com','2012','Laboratoire ODF Laurence MAUGY'],
+  ['1017','openlab@mls.nc','1010','LABORATOIRE OPEN LAB'],
+  ['1005','proceram@mls.nc','1005','PROCERAM SARL'],
+  ['1006','prolabonc@gmail.com','1006','PRO-LABO (SARL)'],
+  ['1008','prothetika@gmail.com','1008','PROTHETIKA'],
+  ['1009','sepdentaire@lagoon.nc','1014','LABO SEP DENTAIRE'],
+  ['6052','contact.labsmile@gmail.com','1017','LABORATOIRE SMILE'],
+  ['2211','dentistesrobinson@outlook.fr','2004','SCM LES DONTISS'],
+  ['2014','draymardnicolas@gmail.com','2015','SELARL DR AYMARD NICOLAS'],
+  ['2043','anthonymazel.sextius@gmail.com','2018','SELARL DR MAZEL ANTHONY'],
+  ['2008','dentiste.simon.galais@gmail.com','2006','CABINET DENTAIRE SIMON GALAIS'],
+  ['2100','dr.lemoing.e@gmail.com','2002','DR LE MOING EMELINE'],
+  ['2202','ordasruze@mls.nc','2021','SCM PAITA DR ORDAS/DR SPANU'],
+  ['','dental3dtahiti@gmail.com','2007','DENTAL 3D TAHITI - MR VILLATA PAUL'],
+  ['','pacificdental987@gmail.com','1019','TAHITI - LABORATOIRE DENTAIRE PACIFIC DENTAL']
+];
+function applyRmpNumbersV1() {
+  if (localStorage.getItem('idem_rmp_numbers_v1')) return;
+  const low = s => String(s || '').trim().toLowerCase();
+  RMP_NUMBERS_V1.forEach(([idem, email, rmp, nom]) => {
+    let c = idem ? state.clients.find(x => String(x.compte || '').trim() === idem) : null;
+    if (!c) c = state.clients.find(x => x.email && low(x.email) === low(email));
+    if (!c) c = state.clients.find(x => normName(x.nom) === normName(nom));
+    if (c) {
+      if (!String(c.compteRMP || '').trim()) c.compteRMP = rmp;
+      if (!c.email) c.email = email;
+      if (idem && !c.compte) c.compte = idem;
+    } else {
+      state.clients.push({ nom, email, tel: '', compte: idem, compteRMP: rmp, etab: '' });
+    }
+  });
+  saveToStorage();
+  localStorage.setItem('idem_rmp_numbers_v1', '1');
 }
 
 function saveToStorage() {
@@ -1492,6 +1579,20 @@ async function deleteQueueFile(id) {
 }
 
 // ==================== NAVIGATION ====================
+// La barre d'onglets reste collée juste sous le bandeau (dont la hauteur varie)
+function stickNavUnderHeader() {
+  const h = document.querySelector('.header'), n = document.querySelector('.nav-tabs');
+  if (h && n) n.style.top = h.offsetHeight + 'px';
+}
+window.addEventListener('resize', stickNavUnderHeader);
+window.addEventListener('orientationchange', () => setTimeout(stickNavUnderHeader, 300));
+if (window.ResizeObserver) {
+  document.addEventListener('DOMContentLoaded', () => {
+    const h = document.querySelector('.header');
+    if (h) new ResizeObserver(stickNavUnderHeader).observe(h);
+  });
+}
+
 function showPage(name) {
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.nav-tab').forEach(t => t.classList.remove('active'));
@@ -2246,6 +2347,18 @@ async function sendAndSave() {
     company: state.company,
     signed: true
   };
+  // Fiche du client (trouvée par le n° de compte ou par le nom du BL) :
+  // pour un BL RMP sans n° RMP, on garde aussi son n° IDEM et son e-mail pour le site.
+  try {
+    const fc = findClient(record.client, record.compte);
+    if (fc && fc.client) {
+      if (record.company === 'RMP') {
+        if (!record.compte && fc.client.compteRMP) record.compte = String(fc.client.compteRMP).trim();
+        if (fc.client.compte) record.compteIdem = String(fc.client.compte).trim();
+      }
+      if (!record.email && fc.client.email) record.email = fc.client.email;
+    }
+  } catch (e) { /* recherche non décisive */ }
   state.history.unshift(record);
   saveToStorage();
   renderHistory();
@@ -2442,6 +2555,18 @@ async function archiveOnly() {
     company: state.company,
     signed: true
   };
+  // Fiche du client (trouvée par le n° de compte ou par le nom du BL) :
+  // pour un BL RMP sans n° RMP, on garde aussi son n° IDEM et son e-mail pour le site.
+  try {
+    const fc = findClient(record.client, record.compte);
+    if (fc && fc.client) {
+      if (record.company === 'RMP') {
+        if (!record.compte && fc.client.compteRMP) record.compte = String(fc.client.compteRMP).trim();
+        if (fc.client.compte) record.compteIdem = String(fc.client.compte).trim();
+      }
+      if (!record.email && fc.client.email) record.email = fc.client.email;
+    }
+  } catch (e) { /* recherche non décisive */ }
   state.history.unshift(record);
   saveToStorage();
   renderHistory();
@@ -2695,7 +2820,14 @@ async function downloadHistoryPDF() {
 }
 
 // ==================== CLIENTS ====================
+// Classe les clients par ordre alphabétique (A -> Z)
+function sortClients() {
+  const key = c => String(c.nom || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().trim();
+  state.clients.sort((a, b) => key(a).localeCompare(key(b), 'fr'));
+}
+
 function renderClients() {
+  sortClients();
   const list = document.getElementById('clients-list');
   if (state.clients.length === 0) {
     list.innerHTML = `<div class="empty-state"><div class="empty-icon">👥</div><div class="empty-title">Aucun client enregistré</div><div class="empty-sub">Ajoute tes clients fréquents</div></div>`;
@@ -2762,6 +2894,7 @@ function saveClient() {
 }
 
 function openClientPicker() {
+  sortClients();
   const list = document.getElementById('picker-list');
   if (state.clients.length === 0) {
     list.innerHTML = '<p style="text-align:center;color:#4a4a4a;padding:20px;">Aucun client — ajoute-en dans l\'onglet Clients</p>';
@@ -2800,7 +2933,7 @@ function clientCompte(c, company) {
 // Nom simplifié pour comparer : minuscules, sans accents, sans "Dr", sans ponctuation
 function normName(s) {
   return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ').replace(/\b(dr|docteur|mr|mme|m|mlle|cabinet|selarl|sarl|scm)\b/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ').replace(/\b(dr|docteur|mr|mme|m|mlle|cabinet|selarl|sarl|scm|eurl|sas|ste|societe|laboratoire|labo|lab|du|de|des|la|le|les)\b/g, ' ')
     .replace(/\s+/g, ' ').trim();
 }
 
@@ -2820,6 +2953,20 @@ function findClient(nom, code) {
   }
   if (!found && search.length >= 4) {
     found = state.clients.find(c => { const n = normName(c.nom); return n.length >= 4 && (n.includes(search) || search.includes(n)); });
+  }
+  if (!found) {
+    // Tous les mots distinctifs du nom du BL se retrouvent dans le nom du client (ou l'inverse)
+    const generic = ['dentaire', 'dental', 'dentistes', 'dentiste', 'prothese', 'protheses', 'nc', 'noumea', 'et'];
+    const words = n => n.split(' ').filter(w => w.length >= 3 && !generic.includes(w));
+    const sw = words(search);
+    if (sw.length) {
+      const cands = state.clients.filter(c => {
+        const cw = words(normName(c.nom));
+        if (!cw.length) return false;
+        return sw.every(w => cw.includes(w)) || cw.every(w => sw.includes(w));
+      });
+      if (cands.length === 1) found = cands[0];
+    }
   }
   return found ? { client: found, by: 'name' } : null;
 }
