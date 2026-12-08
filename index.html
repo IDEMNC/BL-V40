@@ -744,7 +744,7 @@
       <button class="add-client-btn" onclick="openAddClient()" title="Ajouter un client" aria-label="Ajouter un client">+</button>
     </div>
   </div>
-  <span style="position:absolute;top:10px;right:12px;font-size:10px;font-weight:600;color:rgba(255,255,255,0.3);letter-spacing:1px;">V43</span>
+  <span style="position:absolute;top:10px;right:12px;font-size:10px;font-weight:600;color:rgba(255,255,255,0.3);letter-spacing:1px;">V44</span>
 </div>
 
 <div class="nav-tabs">
@@ -1267,6 +1267,18 @@ async function uploadToSite(record, bytes, manual) {
     setSiteStatus(record, 'err', e.message || 'Envoi impossible');
     showToast('⚠️ BL non déposé sur le site : ' + (e.message || 'erreur'), 'error');
   }
+}
+
+// Envoi manuel d'un BL de l'historique vers le site (même s'il y est déjà)
+function manualSendToSite(id) {
+  const r = state.history.find(h => h.id === id);
+  if (!r) return;
+  const co = r.company && COMPANIES[r.company] ? COMPANIES[r.company].name : 'IDEM';
+  const msg = r.site === 'ok'
+    ? `Ce BL (${co}) est déjà sur le site.\nL'envoyer à nouveau ? Il apparaîtra en double dans le compte du client.`
+    : `Envoyer ce BL (${co}) sur le site, dans le compte de ${r.client || 'ce client'} ?`;
+  if (!confirm(msg)) return;
+  resendToSite(id);
 }
 
 function resendToSite(id) {
@@ -1807,6 +1819,7 @@ async function handleFilesSelected(input) {
       let clientName = null;
       let clientCode = null;
       let bonDate = null;
+      let bonCompany = null;
       try {
         const pdf = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
         const page = await pdf.getPage(1);
@@ -1815,11 +1828,12 @@ async function handleFilesSelected(input) {
         const head = await detectHeaderValues(page);
         clientCode = head.code;
         bonDate = head.date;
+        bonCompany = await detectCompany(page);
       } catch(e) { /* détection impossible, champs laissés vides */ }
 
       const id = Date.now() + i;
       await saveQueueFile(id, bytes);
-      state.importQueue.push({ id, filename: file.name, bonNumero: bonNumero || '', clientName: clientName || '', clientCode: clientCode || '', bonDate: bonDate || '', dateAdded: new Date().toISOString() });
+      state.importQueue.push({ id, filename: file.name, bonNumero: bonNumero || '', clientName: clientName || '', clientCode: clientCode || '', bonDate: bonDate || '', company: bonCompany || '', dateAdded: new Date().toISOString() });
       added++;
     } catch(e) {
       showToast('Erreur import « ' + file.name + ' »', 'error');
@@ -1888,6 +1902,19 @@ async function openQueueItem(id) {
   document.getElementById('info-date').textContent = new Date().toLocaleDateString('fr-FR');
   document.getElementById('bon-numero').value = item.bonNumero || '';
 
+  // Société du BL reconnue dans le PDF : on bascule automatiquement IDEM / RMP Pacific
+  let companyNote = '';
+  if (item.company && COMPANIES[item.company]) {
+    if (item.company !== state.company) {
+      state.company = item.company;
+      localStorage.setItem('idem_company', item.company);
+      applyCompany();
+      companyNote = 'BL ' + COMPANIES[item.company].name + ' : société basculée automatiquement';
+    }
+  } else {
+    companyNote = '⚠️ Société non reconnue sur ce BL — vérifie IDEM / RMP Pacific en haut';
+  }
+
   // Pré-remplir le client détecté + chercher son email dans la liste
   if (item.clientName || item.clientCode) {
     document.getElementById('bon-client').value = item.clientName || '';
@@ -1913,6 +1940,7 @@ async function openQueueItem(id) {
   if (item.clientName) detected.push('Client : ' + item.clientName);
   if (item.clientCode) detected.push('Compte ' + item.clientCode);
   showToast('PDF chargé ✓' + (detected.length ? ' — ' + detected.join(', ') : ''), 'success');
+  if (companyNote) setTimeout(() => showToast(companyNote, companyNote.startsWith('⚠️') ? 'error' : 'success'), 2200);
 }
 
 // Affiche / masque la carte "File d'attente" et le bouton "Retour à la file d'attente"
@@ -1994,7 +2022,7 @@ async function detectBonNumber(page) {
     if (currentLine.length) lines.push(currentLine.join(' '));
 
     // Motif : "BL" + éventuelles lettres + séparateur + chiffres/dates (ex: BLC 2905 22/06)
-    const re = /BL[A-Za-z]{0,3}[\s\-\/]?\d[\dA-Za-z\s\-\/]{0,20}/;
+    const re = /BL[A-Za-z]{0,3}[\s\-\/]?\d+/; // ex. « BLC 3555 » (sans la date ni le code client qui suivent)
     for (const line of lines) {
       const match = line.match(re);
       if (match) {
@@ -2002,6 +2030,21 @@ async function detectBonNumber(page) {
       }
     }
   } catch(e) { /* heuristique non décisive, le champ reste modifiable */ }
+  return null;
+}
+
+// Reconnaît la société d'après le texte du BL (en-tête d'Intégral)
+//  - RMP Pacific : « RMP Pacific », « rmp.pacific… »
+//  - IDEM : « Eurl IDEM », « @idem.nc »
+async function detectCompany(page) {
+  try {
+    const tc = await page.getTextContent();
+    const txt = tc.items.map(it => it.str).join(' ').toLowerCase().replace(/\s+/g, ' ');
+    const rmp = /rmp\s*pacific|rmp\.pacific/.test(txt);
+    const idem = /eurl\s*idem|@idem\.nc/.test(txt);
+    if (rmp && !idem) return 'RMP';
+    if (idem && !rmp) return 'IDEM';
+  } catch (e) { /* non décisif */ }
   return null;
 }
 
@@ -2652,6 +2695,7 @@ function renderHistory() {
       <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px;">
         <span class="badge-signed">✓ Signé</span>
         ${siteBadge(h)}
+        ${h.hasPdf && h.site !== 'err' && h.site !== 'wait' ? `<button class="btn btn-outline btn-sm" onclick="manualSendToSite(${h.id})" style="padding:5px 10px;font-size:11px;">🌐 ${h.site === 'ok' ? 'Renvoyer' : 'Envoyer'} au site</button>` : ''}
         ${h.hasPdf ? `<button class="btn btn-outline btn-sm" onclick="openHistoryPDF(${h.id})" style="padding:5px 10px;font-size:11px;">📄 PDF</button>` : ''}
         <button class="btn btn-outline btn-sm" onclick="deleteHistory(${h.id})" style="padding:5px 10px;font-size:11px;">🗑</button>
       </div>
