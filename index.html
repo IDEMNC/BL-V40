@@ -451,6 +451,12 @@
   .queue-item:last-child { border-bottom: none; }
   .queue-item-bon { font-size: 14px; font-weight: 700; color: #1a1a1a; }
   .queue-item-file { font-size: 12px; color: #4a4a4a; margin-top: 2px; }
+  /* V45 : BL envoyés depuis Intégral (site idem.nc) */
+  .remote-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:12px; padding:12px 14px; border-radius:14px; background:#fff4ef; border:1.5px solid #f6c7b4; }
+  .remote-bar-txt { font-size:13px; color:#4a4a4a; line-height:1.35; }
+  .remote-bar-txt b { color:#c0392b; font-size:15px; }
+  .remote-tag { display:inline-block; margin-left:6px; padding:1px 7px; border-radius:999px; background:#fde4d9; color:#b53f17; font-size:10px; font-weight:700; vertical-align:2px; }
+  .queue-item-client { font-size:12px; color:#1a1a1a; margin-top:2px; font-weight:600; }
 
   /* PDF PREVIEW */
   #pdf-preview-container {
@@ -744,7 +750,7 @@
       <button class="add-client-btn" onclick="openAddClient()" title="Ajouter un client" aria-label="Ajouter un client">+</button>
     </div>
   </div>
-  <span style="position:absolute;top:10px;right:12px;font-size:10px;font-weight:600;color:rgba(255,255,255,0.3);letter-spacing:1px;">V44</span>
+  <span style="position:absolute;top:10px;right:12px;font-size:10px;font-weight:600;color:rgba(255,255,255,0.3);letter-spacing:1px;">V45</span>
 </div>
 
 <div class="nav-tabs">
@@ -769,6 +775,11 @@
     <div class="step-page active" id="step-1">
       <div class="section-title">Import du bon</div>
       <div class="section-sub">Importe ton bon de livraison PDF généré par ton logiciel</div>
+
+      <div class="remote-bar" id="remote-bar" style="display:none;">
+        <div class="remote-bar-txt"><b>🖨️ BL à livrer</b><br><span id="remote-status">Vérification…</span></div>
+        <button class="btn btn-outline btn-sm" id="remote-btn" onclick="syncRemoteBLs(true)" style="white-space:nowrap;">🔄 Actualiser</button>
+      </div>
 
       <div class="import-zone" onclick="document.getElementById('pdf-input').click()">
         <div class="import-icon">📄</div>
@@ -1186,6 +1197,7 @@ function saveSiteSettings() {
   state.site.on = { IDEM: document.getElementById('site-on-IDEM').checked, RMP: document.getElementById('site-on-RMP').checked };
   localStorage.setItem('idem_site', JSON.stringify(state.site));
   document.getElementById('site-url').value = state.site.url;
+  setTimeout(() => syncRemoteBLs(false), 300);
 }
 
 function siteAuthHeader() {
@@ -1333,6 +1345,145 @@ async function detectHeaderValues(page) {
   return out;
 }
 
+// ==================== V45 : BL À LIVRER (Intégral → site → appli) ====================
+// Les BL imprimés depuis Intégral sur l'imprimante « IDEM Livraison » arrivent sur le site
+// (onglet « BL en attente ») ; l'appli les récupère ici et les range dans la file d'attente.
+let blwSyncing = false;
+let blwLastCount = 0;
+
+function blwEsc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function blwBar(txt, show) {
+  const bar = document.getElementById('remote-bar');
+  if (!bar) return;
+  bar.style.display = show === false ? 'none' : 'flex';
+  if (txt != null) document.getElementById('remote-status').textContent = txt;
+}
+
+async function blwSetRemote(remoteId, data) {
+  if (!remoteId || !siteReady()) return false;
+  try {
+    const r = await fetch(state.site.url + '/wp-json/idem-bl/v1/attente/' + remoteId, {
+      method: 'POST',
+      headers: { Authorization: siteAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+    return r.ok;
+  } catch (e) { return false; }
+}
+
+// Le BL signé (ou archivé) : il disparaît de la liste du site.
+// En cas d'échec réseau, on retient la demande et on la renvoie à la prochaine synchro.
+function blwMarkDone(qid, record) {
+  const item = state.importQueue.find(q => q.id === qid);
+  if (!item || !item.remoteId) return;
+  const data = { status: 'signe', bl: (record && record.bon) || item.bonNumero || '' };
+  blwSetRemote(item.remoteId, data).then(ok => {
+    if (ok) return;
+    let pend = [];
+    try { pend = JSON.parse(localStorage.getItem('idem_blw_pending_done') || '[]'); } catch (e) {}
+    pend.push({ id: item.remoteId, data });
+    localStorage.setItem('idem_blw_pending_done', JSON.stringify(pend));
+  });
+}
+
+async function blwFlushPendingDone() {
+  let pend = [];
+  try { pend = JSON.parse(localStorage.getItem('idem_blw_pending_done') || '[]'); } catch (e) {}
+  if (!pend.length) return [];
+  const left = [];
+  for (const p of pend) { if (!(await blwSetRemote(p.id, p.data))) left.push(p); }
+  localStorage.setItem('idem_blw_pending_done', JSON.stringify(left));
+  return pend.filter(p => !left.includes(p)).map(p => p.id);
+}
+
+async function syncRemoteBLs(manual) {
+  if (!siteReady()) {
+    blwBar('Réglez la connexion au site (onglet ⚙️ Config) pour recevoir les BL d\'Intégral.', true);
+    if (manual) showToast('Connexion au site non réglée (onglet Config)', 'error');
+    return;
+  }
+  if (blwSyncing) return;
+  blwSyncing = true;
+  const btn = document.getElementById('remote-btn');
+  if (btn) btn.disabled = true;
+  if (manual) blwBar('Vérification…', true);
+  try {
+    await blwFlushPendingDone();
+    const r = await fetch(state.site.url + '/wp-json/idem-bl/v1/attente?_=' + Date.now(), { headers: { Authorization: siteAuthHeader() }, cache: 'no-store' });
+    if (!r.ok) {
+      let msg = 'erreur ' + r.status;
+      try { const j = await r.json(); if (j && j.message) msg = j.message; } catch (e) {}
+      throw new Error(msg);
+    }
+    const data = await r.json();
+    const remote = (data && data.bls) || [];
+    const remoteIds = remote.map(b => b.id);
+
+    // 1. BL signés ailleurs (autre appareil) ou retirés sur le site : on les enlève de la file
+    let removed = 0;
+    state.importQueue = state.importQueue.filter(q => {
+      if (!q.remoteId || remoteIds.includes(q.remoteId)) return true;
+      if (q.id === state.currentQueueId) return true; // en cours de signature : on n'y touche pas
+      deleteQueueFile(q.id);
+      removed++;
+      return false;
+    });
+
+    // 2. Nouveaux BL : téléchargement, lecture (n°, client, compte, date, société), ajout à la file
+    const known = state.importQueue.filter(q => q.remoteId).map(q => q.remoteId);
+    const fresh = remote.filter(b => !known.includes(b.id));
+    let added = 0;
+    if (fresh.length) {
+      const pdfjsLib = window['pdfjs-dist/build/pdf'];
+      pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      for (let i = 0; i < fresh.length; i++) {
+        const b = fresh[i];
+        try {
+          const pr = await fetch(state.site.url + '/wp-json/idem-bl/v1/attente/' + b.id + '/pdf', { headers: { Authorization: siteAuthHeader() }, cache: 'no-store' });
+          if (!pr.ok) continue;
+          const bytes = new Uint8Array(await pr.arrayBuffer());
+          let bonNumero = '', clientName = '', clientCode = '', bonDate = '', bonCompany = '';
+          try {
+            const pdf = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+            const page = await pdf.getPage(1);
+            bonNumero = (await detectBonNumber(page)) || '';
+            clientName = (await detectClientName(page)) || '';
+            const head = await detectHeaderValues(page);
+            clientCode = head.code || '';
+            bonDate = head.date || '';
+            bonCompany = (await detectCompany(page)) || '';
+          } catch (e) { /* lecture non décisive : champs modifiables à l'ouverture */ }
+          const id = Date.now() + i;
+          await saveQueueFile(id, bytes);
+          state.importQueue.push({ id, remoteId: b.id, filename: b.file || ('BL-' + b.id + '.pdf'), bonNumero, clientName, clientCode, bonDate, company: bonCompany, dateAdded: new Date().toISOString() });
+          added++;
+          // On renvoie au site ce qu'on a lu, pour l'afficher dans l'onglet « BL en attente »
+          if (!b.client && !b.bl) {
+            blwSetRemote(b.id, { bl: bonNumero, client: clientName, account: clientCode, date: bonDate, company: bonCompany ? COMPANIES[bonCompany].name : '' });
+          }
+        } catch (e) { /* on réessaiera à la prochaine synchro */ }
+      }
+    }
+
+    if (added || removed) { saveQueueToStorage(); updateQueueUI(); }
+    const n = state.importQueue.filter(q => q.remoteId).length;
+    const hh = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    blwBar((n ? n + ' BL reçu' + (n > 1 ? 's' : '') + ' d\'Intégral dans la file' : 'Aucun BL en attente') + ' · vérifié à ' + hh, true);
+    if (added) showToast('🖨️ ' + added + ' nouveau' + (added > 1 ? 'x' : '') + ' BL reçu' + (added > 1 ? 's' : '') + ' d\'Intégral', 'success');
+    else if (manual) showToast(n ? '✓ À jour' : '✓ Aucun nouveau BL', 'success');
+    blwLastCount = n;
+  } catch (e) {
+    blwBar('Site injoignable pour le moment (' + (e.message || 'réseau') + ')', true);
+    if (manual) showToast('✗ Impossible de récupérer les BL : ' + (e.message || 'réseau'), 'error');
+  } finally {
+    blwSyncing = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
 // ==================== INIT ====================
 window.onload = () => {
   COMPANIES.IDEM.logo = document.getElementById('header-logo-img').src;
@@ -1343,6 +1494,9 @@ window.onload = () => {
   updateQueueUI();
   initViewerPinchZoom();
   stickNavUnderHeader();
+  syncRemoteBLs(false);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) syncRemoteBLs(false); });
+  setInterval(() => { if (!document.hidden) syncRemoteBLs(false); }, 60000);
 };
 
 function loadFromStorage() {
@@ -1958,7 +2112,8 @@ function updateQueueUI() {
         const fname = item.filename.length > 24 ? item.filename.substring(0, 24) + '...' : item.filename;
         return `<div class="queue-item">
           <div class="queue-item-info">
-            <div class="queue-item-bon">${item.bonNumero ? 'N° ' + item.bonNumero : 'N° non détecté'}</div>
+            <div class="queue-item-bon">${item.bonNumero ? 'N° ' + item.bonNumero : 'N° non détecté'}${item.remoteId ? '<span class="remote-tag">🖨️ Intégral</span>' : ''}</div>
+            ${item.clientName ? '<div class="queue-item-client">' + blwEsc(item.clientName) + (item.clientCode ? ' · ' + blwEsc(item.clientCode) : '') + '</div>' : ''}
             <div class="queue-item-file">${fname}</div>
           </div>
           <div style="display:flex;gap:6px;align-items:center;">
@@ -2411,6 +2566,7 @@ async function sendAndSave() {
   //       (un bon signé ne doit plus être proposé une seconde fois)
   if (state.currentQueueId) {
     const qid = state.currentQueueId;
+    blwMarkDone(qid, record);
     state.importQueue = state.importQueue.filter(q => q.id !== qid);
     saveQueueToStorage();
     deleteQueueFile(qid);
@@ -2618,6 +2774,7 @@ async function archiveOnly() {
   // 2. Retirer de la file d'attente si applicable
   if (state.currentQueueId) {
     const qid = state.currentQueueId;
+    blwMarkDone(qid, record);
     state.importQueue = state.importQueue.filter(q => q.id !== qid);
     saveQueueToStorage();
     deleteQueueFile(qid);
@@ -2653,7 +2810,12 @@ async function archiveOnly() {
 
 // ==================== SUPPRESSION FILE D'ATTENTE ====================
 function removeFromQueue(id) {
-  if (!confirm('Retirer ce bon de la file d\'attente ? Il ne sera pas archivé.')) return;
+  const qi = state.importQueue.find(q => q.id === id);
+  const remote = qi && qi.remoteId;
+  if (!confirm(remote
+    ? 'Retirer ce BL de la liste « BL à livrer » ? Il ne sera pas archivé, et il disparaîtra aussi de la liste « BL en attente » du site.'
+    : 'Retirer ce bon de la file d\'attente ? Il ne sera pas archivé.')) return;
+  if (remote) blwSetRemote(qi.remoteId, { status: 'supprime' });
   state.importQueue = state.importQueue.filter(q => q.id !== id);
   saveQueueToStorage();
   deleteQueueFile(id);
